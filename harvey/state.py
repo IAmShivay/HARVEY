@@ -920,6 +920,74 @@ class StateManager:
                 row = await cursor.fetchone()
                 return self._prospect_from_row(row) if row else None
 
+    async def existing_prospect_emails(self, emails: list[str]) -> set[str]:
+        """Normalised emails already on file, in one pass (bulk import dedup)."""
+        values = sorted({_norm(e) for e in emails if _norm(e)})
+        found: set[str] = set()
+        if not values:
+            return found
+        async with self._connect() as db:
+            for start in range(0, len(values), 500):
+                chunk = values[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                async with db.execute(
+                    f"SELECT email FROM prospects WHERE email IN ({marks})", chunk
+                ) as cursor:
+                    found.update(row[0] for row in await cursor.fetchall())
+        return found
+
+    async def existing_prospect_linkedins(self, urls: list[str]) -> set[str]:
+        """Normalised LinkedIn URLs already on file, in one pass."""
+        values = sorted({(u or "").strip().lower() for u in urls
+                         if (u or "").strip()})
+        found: set[str] = set()
+        if not values:
+            return found
+        async with self._connect() as db:
+            for start in range(0, len(values), 500):
+                chunk = values[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                async with db.execute(
+                    f"SELECT DISTINCT lower(linkedin_url) FROM prospects "
+                    f"WHERE lower(linkedin_url) IN ({marks})",
+                    chunk,
+                ) as cursor:
+                    found.update(row[0] for row in await cursor.fetchall())
+        return found
+
+    async def existing_company_domains(self, domains: list[str]) -> set[str]:
+        """Normalised domains already on file, in one pass (bulk import dedup)."""
+        values = sorted({_norm(d) for d in domains if _norm(d)})
+        found: set[str] = set()
+        if not values:
+            return found
+        async with self._connect() as db:
+            for start in range(0, len(values), 500):
+                chunk = values[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                async with db.execute(
+                    f"SELECT domain FROM companies WHERE domain IN ({marks})", chunk
+                ) as cursor:
+                    found.update(row[0] for row in await cursor.fetchall())
+        return found
+
+    async def existing_company_external_ids(self, external_ids: list[str]) -> set[str]:
+        """Provider/import external ids already on file, in one pass."""
+        values = sorted({(e or "").strip() for e in external_ids if (e or "").strip()})
+        found: set[str] = set()
+        if not values:
+            return found
+        async with self._connect() as db:
+            for start in range(0, len(values), 500):
+                chunk = values[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                async with db.execute(
+                    f"SELECT external_id FROM companies WHERE external_id IN ({marks})",
+                    chunk,
+                ) as cursor:
+                    found.update(row[0] for row in await cursor.fetchall())
+        return found
+
     async def update_prospect_email(
         self, prospect_id: str, email: str, email_status: str
     ):

@@ -410,6 +410,7 @@ function loadCurrentTab() {
     case 'today': loadLiveStatus(); loadToday(); loadTrend(); loadFunnel(); loadSetupStatus(); loadRuns(); loadTodayActivity(); break;
     case 'signals': loadSignals(); break;
     case 'discover': loadDiscoverProviders(); break;
+    case 'import': loadImportStatus(); break;
     case 'companies': if (!companyDrill) loadCompanies(); break;
     case 'prospects': loadProspects(); break;
     case 'campaigns': loadCampaigns(); break;
@@ -1044,6 +1045,333 @@ function renderDiscoverResult(report, running) {
         (report.errors || []).slice(0, 8).map(e =>
           '<div class="check-help">' + escHtml(e) + '</div>').join('') + '</div>'
       : '');
+}
+
+// ── Import: the operator's own lead file ──
+
+let _importPoll = null;
+let _importPreviewed = false;
+let _importRunning = false;
+
+function downloadImportTemplate(btn) {
+  downloadCsv('/api/import/template.csv', 'harvey-import-template.csv', btn);
+}
+
+function importFile() {
+  const input = document.getElementById('import-file');
+  return input && input.files && input.files[0] ? input.files[0] : null;
+}
+
+function importSheet() {
+  const el = document.getElementById('import-sheet');
+  return el && el.value ? el.value : '';
+}
+
+function importVerify() {
+  const el = document.getElementById('import-verify');
+  return el ? el.value : 'missing';
+}
+
+function importSize(bytes) {
+  if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  if (bytes >= 1024) return Math.round(bytes / 1024) + ' KB';
+  return bytes + ' B';
+}
+
+function importError(data, fallback) {
+  const msg = (data && (data.error || data.message || data.detail)) || fallback;
+  return '<div class="card"><div class="test-result error">' +
+    escHtml(msg) + '</div></div>';
+}
+
+function importProgress() {
+  const checking = importVerify() !== 'never'
+    ? ' and checking addresses with the verifier' : '';
+  return '<div class="card"><h3>Importing…</h3>' +
+    '<p class="muted" style="font-size:13px">Harvey is adding the companies ' +
+    'and contacts' + checking + '. You can leave this tab; the import keeps ' +
+    'running on the server.</p>' +
+    '<div class="test-result pending" style="margin-top:12px">Rows are written ' +
+    'as they are checked. A file with hundreds of addresses can take a few ' +
+    'minutes.</div></div>';
+}
+
+function importResetPreview() {
+  _importPreviewed = false;
+  const run = document.getElementById('import-run-btn');
+  if (run) run.disabled = true;
+  const result = document.getElementById('import-result');
+  if (result) result.innerHTML = '';
+}
+
+function importFileChanged() {
+  if (_importRunning) {
+    showToast('Wait for the current import to finish.', 'error');
+    document.getElementById('import-file').value = '';
+    return;
+  }
+  const group = document.getElementById('import-sheet-group');
+  const select = document.getElementById('import-sheet');
+  if (group) group.style.display = 'none';
+  if (select) select.innerHTML = '';
+  importResetPreview();
+  const file = importFile();
+  if (file) {
+    document.getElementById('import-result').innerHTML =
+      '<div class="card"><p class="muted" style="font-size:13px;margin:0">' +
+      escHtml(file.name) + ' · ' + importSize(file.size) +
+      ' — press Preview to see what Harvey will do.</p></div>';
+  }
+}
+
+function importVerifyChanged() {
+  importResetPreview();
+  const file = importFile();
+  if (file && !_importRunning) {
+    document.getElementById('import-result').innerHTML =
+      '<div class="card"><p class="muted" style="font-size:13px;margin:0">' +
+      'Press Preview to check the file with this email setting.</p></div>';
+  }
+}
+
+function fillImportSheets(report) {
+  const group = document.getElementById('import-sheet-group');
+  const select = document.getElementById('import-sheet');
+  if (!group || !select) return;
+  const sheets = report.sheets || [];
+  if (sheets.length < 2) { group.style.display = 'none'; return; }
+  const current = report.sheet || select.value || sheets[0];
+  select.innerHTML = sheets.map(s =>
+    '<option value="' + escHtml(s) + '"' +
+    (s === current ? ' selected' : '') + '>' + escHtml(s) + '</option>').join('');
+  group.style.display = '';
+}
+
+function readImportFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : '');
+    };
+    reader.onerror = () => reject(new Error('Could not read that file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function importBody(file, base64) {
+  return {
+    filename: file.name,
+    content_base64: base64,
+    sheet: importSheet(),
+    verify: importVerify(),
+  };
+}
+
+async function previewImport() {
+  const file = importFile();
+  const el = document.getElementById('import-result');
+  if (!file) { showToast('Choose a workbook or CSV first.', 'error'); return; }
+  if (file.size > 10 * 1024 * 1024) {
+    el.innerHTML = importError(null, 'That file is larger than 10 MB. Split it, or import a CSV.');
+    return;
+  }
+  const previewBtn = document.getElementById('import-preview-btn');
+  const runBtn = document.getElementById('import-run-btn');
+  previewBtn.disabled = true;
+  previewBtn.textContent = 'Reading…';
+  runBtn.disabled = true;
+  el.innerHTML = '<div class="card"><p class="muted" style="font-size:13px;margin:0">' +
+    'Reading ' + escHtml(file.name) + '…</p></div>';
+  try {
+    const base64 = await readImportFile(file);
+    const data = await api('/api/import/preview', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(importBody(file, base64)),
+    });
+    if (!data || !data.ok) {
+      el.innerHTML = importError(data, 'Could not read that file.');
+      _importPreviewed = false;
+      return;
+    }
+    _importPreviewed = true;
+    fillImportSheets(data);
+    renderImportReport(data, true);
+    runBtn.disabled = !(Number(data.will_import) > 0);
+  } catch (error) {
+    el.innerHTML = importError(null, error.message || 'Could not read that file.');
+    _importPreviewed = false;
+  } finally {
+    previewBtn.disabled = false;
+    previewBtn.textContent = 'Preview';
+  }
+}
+
+async function runImport() {
+  const file = importFile();
+  if (!file) { showToast('Choose a workbook or CSV first.', 'error'); return; }
+  if (!_importPreviewed) { showToast('Preview the file first.', 'error'); return; }
+  const runBtn = document.getElementById('import-run-btn');
+  const previewBtn = document.getElementById('import-preview-btn');
+  runBtn.disabled = true;
+  runBtn.textContent = 'Starting…';
+  previewBtn.disabled = true;
+  try {
+    const base64 = await readImportFile(file);
+    const data = await api('/api/import/run', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(importBody(file, base64)),
+    });
+    if (!data || !data.success) {
+      showToast(failMsg(data, 'Could not start the import.'), 'error');
+      runBtn.disabled = false;
+      runBtn.textContent = 'Import';
+      previewBtn.disabled = false;
+      return;
+    }
+    _importRunning = true;
+    document.getElementById('import-result').innerHTML = importProgress();
+    showToast('Import started.', 'success');
+    startImportPolling();
+  } catch (error) {
+    showToast(error.message || 'Could not start the import.', 'error');
+    runBtn.disabled = false;
+    runBtn.textContent = 'Import';
+    previewBtn.disabled = false;
+  }
+}
+
+function startImportPolling() {
+  if (_importPoll) return;
+  _importPoll = setInterval(loadImportStatus, 2000);
+}
+
+async function loadImportStatus() {
+  const data = await api('/api/import/status');
+  if (!data) return;
+  if (data.running) {
+    _importRunning = true;
+    const el = document.getElementById('import-result');
+    if (el) el.innerHTML = importProgress();
+    startImportPolling();
+    return;
+  }
+  const wasRunning = _importRunning;
+  _importRunning = false;
+  if (_importPoll) { clearInterval(_importPoll); _importPoll = null; }
+  // A fresh preview is the newest thing on screen; don't replace it with an
+  // older finished run just because the tab was reopened.
+  if (_importPreviewed && !wasRunning) return;
+  const el = document.getElementById('import-result');
+  if (!el) return;
+  if (data.error) {
+    el.innerHTML = importError({error: data.error}, 'The import failed.');
+    showToast('Import failed — ' + data.error, 'error');
+  } else if (data.report) {
+    renderImportReport(data.report, false);
+    showToast(data.report.message || 'Import finished.',
+              (data.report.errors || []).length ? 'error' : 'success');
+  }
+  const runBtn = document.getElementById('import-run-btn');
+  const previewBtn = document.getElementById('import-preview-btn');
+  if (runBtn) { runBtn.disabled = true; runBtn.textContent = 'Import'; }
+  if (previewBtn) previewBtn.disabled = false;
+}
+
+function renderImportReport(report, dryRun) {
+  const el = document.getElementById('import-result');
+  if (!el) return;
+  const stat = (label, value, tone) =>
+    '<div class="stat-card"><div class="label">' + label + '</div>' +
+    '<div class="value"' + (tone ? ' style="color:var(--' + tone + ')"' : '') +
+    '>' + value + '</div></div>';
+  const statusTone = s => s === 'verified' ? 'verified'
+    : (s === 'risky' ? 'risky' : 'guess');
+
+  let html = '<div class="subhead">' + (dryRun ? 'Preview' : 'Result') + '</div>';
+  html += '<div class="stats-grid">' +
+    stat('Contacts ready', Number(report.rows_ready) || 0, 'accent') +
+    stat('Skipped rows', Number(report.rows_skipped) || 0) +
+    stat('New companies', Number(report.companies_new) || 0) +
+    stat('Already in Harvey', Number(report.duplicates_in_db) || 0) +
+    (report.to_verify ? stat('To verify', Number(report.to_verify) || 0) : '') +
+    (!dryRun ? stat('Deliverable', Number(report.writable) || 0, 'good') : '') +
+    '</div>';
+
+  const statuses = Object.entries(report.statuses || {});
+  if (statuses.length) {
+    html += '<div class="card"><h3>Email status</h3><div>' +
+      statuses.sort((a, b) => a[0].localeCompare(b[0])).map(([name, count]) =>
+        '<span class="email-tag ' + statusTone(name) + '" style="margin:0 8px 6px 0">' +
+        escHtml(name) + ' ' + (Number(count) || 0) + '</span>').join('') +
+      '</div></div>';
+  }
+
+  const verifier = report.verifier;
+  if (verifier && verifier.provider) {
+    const left = verifier.remaining === null || verifier.remaining === undefined
+      ? 'balance unknown' : Number(verifier.remaining) + ' credits left';
+    html += '<div class="card"><div class="check-help">Verifier: ' +
+      escHtml(verifier.provider) + ' · ' + escHtml(left) + '</div></div>';
+  } else if (verifier && verifier.status === 'missing') {
+    html += '<div class="card"><div class="check-help">No verifier is configured, ' +
+      'so blank statuses will import as guess and will not be emailed.</div></div>';
+  }
+
+  if ((report.warnings || []).length) {
+    html += '<div class="card"><h3>Before you import</h3>' +
+      (report.warnings || []).map(w =>
+        '<div class="test-result pending" style="margin-top:8px">' +
+        escHtml(w) + '</div>').join('') + '</div>';
+  }
+
+  if ((report.problems || []).length) {
+    html += '<div class="card"><h3>Skipped rows</h3>' +
+      (report.problems || []).map(p => {
+        const who = p.email || p.company || '';
+        return '<div class="check-help">Line ' + escHtml(String(p.line)) + ': ' +
+          escHtml(p.reason || 'could not use this row') +
+          (who ? ' — ' + escHtml(who) : '') + '</div>';
+      }).join('') +
+      (Number(report.rows_skipped) > (report.problems || []).length
+        ? '<div class="check-help">… and ' +
+          (Number(report.rows_skipped) - (report.problems || []).length) +
+          ' more</div>' : '') +
+      '</div>';
+  }
+
+  const sample = report.sample || [];
+  if (sample.length) {
+    html += '<div class="table-card"><table><thead><tr>' +
+      '<th>Company</th><th>Contact</th><th>Email</th><th>Status</th>' +
+      '</tr></thead><tbody>' +
+      sample.map(r => '<tr><td>' + escHtml(r.company) + '</td><td>' +
+        escHtml(r.contact) + '</td><td>' + escHtml(r.email) + '</td><td>' +
+        '<span class="email-tag ' + statusTone(r.email_status) + '" style="margin:0">' +
+        escHtml(r.email_status) + '</span></td></tr>').join('') +
+      '</tbody></table></div>';
+  }
+
+  const mapping = Object.entries(report.mapping || {});
+  if (mapping.length || (report.unmapped_headers || []).length) {
+    html += '<details class="card" style="margin-top:16px"><summary>Columns matched</summary>' +
+      '<div class="check-help" style="margin-top:10px">' +
+      mapping.map(([field, header]) =>
+        escHtml(header) + ' → ' + escHtml(field.replace(/_/g, ' '))).join(' · ') +
+      '</div>' +
+      ((report.unmapped_headers || []).length
+        ? '<div class="check-help">Ignored: ' +
+          (report.unmapped_headers || []).map(escHtml).join(', ') + '</div>' : '') +
+      '</details>';
+  }
+
+  if (report.message) {
+    html += '<div class="test-result ' +
+      ((report.errors || []).length ? 'error' : 'success') + '">' +
+      escHtml(report.message) + '</div>';
+  }
+  el.innerHTML = html;
 }
 
 // ── Cohort builder: a prospect list is a query ──

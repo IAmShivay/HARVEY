@@ -16,6 +16,18 @@ HARVEY_HOST = os.environ.get("HARVEY_HOST", "").strip()
 HARVEY_DIR = os.environ.get("HARVEY_DIR", r"D:\GRAPHITAGE\harvey")
 HARVEY_RUN_AS = os.environ.get("HARVEY_RUN_AS", "").strip()
 SSH_KEY = os.path.expanduser(os.environ.get("SSH_KEY", "~/.ssh/oci_a1"))
+# On Windows, Git's bundled ssh cannot use Bitwarden's agent (its libcrypto
+# rejects the agent key). Windows OpenSSH speaks the same named pipe the
+# Bitwarden desktop agent exposes, so prefer it when it is installed.
+SSH_BIN = os.environ.get("HARVEY_SSH_BIN", "").strip()
+if not SSH_BIN:
+    if os.name == "nt":
+        candidate = os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"),
+            "System32", "OpenSSH", "ssh.exe")
+        SSH_BIN = candidate if os.path.isfile(candidate) else "ssh"
+    else:
+        SSH_BIN = "ssh"
 A1_HOST = os.environ.get("A1_RETRY_HOST", "").strip()
 A1_LOG = os.environ.get("A1_RETRY_LOG", "~/oci-a1-retry/a1_retry.log")
 SERVER_HOSTS = [h.strip() for h in os.environ.get("SERVER_HOSTS", "").split(",") if h.strip()]
@@ -31,8 +43,13 @@ mcp = FastMCP("harvey")
 
 
 def _ssh(host: str, command: str) -> list[str]:
-    return ["ssh", "-n", "-i", SSH_KEY, "-o", "BatchMode=yes",
-            "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}", host, command]
+    args = [SSH_BIN, "-n", "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}"]
+    # Agent keys (Bitwarden) need no -i. Only pass a real private-key file;
+    # the old default pointed at a .pub, which OpenSSH cannot load.
+    if SSH_KEY and not SSH_KEY.endswith(".pub") and os.path.isfile(SSH_KEY):
+        args += ["-i", SSH_KEY]
+    return args + [host, command]
 
 
 def _run(argv: list[str], cwd: str | None = None) -> str:

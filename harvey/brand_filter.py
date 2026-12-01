@@ -143,8 +143,13 @@ async def _fetch(client: httpx.AsyncClient, sem: asyncio.Semaphore, url: str) ->
 
 
 async def _load_companies(db, company_ids: list[str] | None) -> list[tuple]:
+    # A company imported from the operator's own lead file is never judged:
+    # they chose it deliberately, and a US/whoesale/storefront heuristic must
+    # not delete it behind their back. The importer records this marker key.
     sql = ("select id, coalesce(name,''), domain, coalesce(website,'') from companies "
-           "where domain is not null and domain != ''")
+           "where domain is not null and domain != '' "
+           "and id not in (select substr(key, length('imported_company:') + 1) "
+           "               from settings where key like 'imported_company:%')")
     params: list = []
     if company_ids is not None:
         if not company_ids:

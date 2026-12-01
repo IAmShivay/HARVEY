@@ -1,6 +1,8 @@
 """Harvey Dashboard — local web UI to set up, control, and monitor Harvey."""
 
 import asyncio
+import base64
+import binascii
 import ipaddress
 import json
 import logging
@@ -985,6 +987,19 @@ def _state():
     return StateManager(db_path=str(DB_PATH))
 
 
+def _import_config():
+    """The live config, or None when setup hasn't produced one yet.
+
+    Import must still work on a half-configured install; the only thing it
+    reads from config is ``send_to_risky``, whose safe default is off.
+    """
+    from harvey.config import ConfigError, load_config
+    try:
+        return load_config()
+    except ConfigError:
+        return None
+
+
 # What a reviewer needs next to a draft to check its claims against the facts.
 OUTBOX_CONTEXT_SIGNALS = (
     "TECH_STACK", "INCUMBENT_AGENCY", "HIRING_ROLE", "RUNNING_GOOGLE_ADS", "NO_ONLINE_BOOKING",
@@ -1457,6 +1472,157 @@ async def export_prospects(all: bool = False, min_score: int = 0, email_status: 
         text,
         media_type="text/csv",
         headers={"Content-Disposition": 'attachment; filename="prospects.csv"'},
+    )
+
+
+# ── Lead import ──
+#
+# The browser reads the chosen file and posts it as base64 JSON, so the
+# dashboard needs no multipart parser and never writes the upload to disk.
+# Verification can take minutes at 500 addresses, so a run goes in the
+# background and the page polls /api/import/status.
+
+_import_task: asyncio.Task | None = None
+_import_report: dict | None = None
+_import_error = ""
+_import_started_at = ""
+
+
+def _import_upload(body: dict) -> tuple[bytes, str, str, str]:
+    """Validate an import request body and decode its file."""
+    from harvey.lead_import import MAX_FILE_BYTES, LeadImportError
+
+    raw = body.get("content_base64")
+    if not isinstance(raw, str) or not raw:
+        raise LeadImportError("Choose a file to import.")
+    # Reject an oversized body before allocating the decoded copy.
+    if len(raw) > ((MAX_FILE_BYTES + 2) // 3) * 4 + 16:
+        raise LeadImportError(
+            f"That file is larger than {MAX_FILE_BYTES // (1024 * 1024)} MB. "
+            "Split it, or import a CSV.")
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise LeadImportError("The upload was not valid base64; choose the file again.")
+    if len(data) > MAX_FILE_BYTES:
+        raise LeadImportError(
+            f"That file is larger than {MAX_FILE_BYTES // (1024 * 1024)} MB. "
+            "Split it, or import a CSV.")
+    filename = os.path.basename(str(body.get("filename") or "import"))
+    if not filename or filename in {".", ".."}:
+        raise LeadImportError("The upload has no filename.")
+    if len(filename) > 200:
+        raise LeadImportError("That filename is too long.")
+    sheet = body.get("sheet")
+    sheet = sheet.strip() if isinstance(sheet, str) else ""
+    if len(sheet) > 120:
+        raise LeadImportError("That worksheet name is too long.")
+    verify = body.get("verify") or "missing"
+    if verify not in {"missing", "always", "never"}:
+        raise LeadImportError("verify must be one of: missing, always, never.")
+    return data, filename, sheet, verify
+
+
+@app.post("/api/import/preview")
+async def preview_lead_import(request: Request):
+    """Parse an upload and report what it would do, without writing."""
+    from harvey.config import load_env
+    from harvey.lead_import import LeadImportError, preview_import
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid request body."},
+                            status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "Invalid request body."},
+                            status_code=400)
+    try:
+        data, filename, sheet, verify = _import_upload(body)
+        state = _state()
+        await state.init_db()
+        return await preview_import(
+            data, filename, sheet=sheet, verify=verify,
+            state=state, env=load_env(), config=_import_config(),
+        )
+    except LeadImportError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+    except Exception as e:
+        logger.exception("Lead import preview failed")
+        return JSONResponse({"ok": False, "error": f"Could not read that file: {e}"},
+                            status_code=500)
+
+
+async def _run_import_job(data: bytes, filename: str, sheet: str, verify: str):
+    global _import_report, _import_error
+    try:
+        from harvey.config import load_env
+        from harvey.lead_import import import_leads
+
+        state = _state()
+        await state.init_db()
+        _import_report = await import_leads(
+            data, filename, sheet=sheet, verify=verify,
+            state=state, env=load_env(), config=_import_config(),
+        )
+    except Exception as e:
+        logger.exception("Lead import failed")
+        _import_error = str(e) or "Import failed."
+
+
+@app.post("/api/import/run")
+async def run_lead_import(request: Request):
+    """Start an import in the background; poll /api/import/status for it."""
+    global _import_task, _import_report, _import_error, _import_started_at
+    from harvey.lead_import import LeadImportError
+
+    if _import_task and not _import_task.done():
+        return JSONResponse(
+            {"success": False, "message": "An import is already running."},
+            status_code=409)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "Invalid request body."},
+                            status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "message": "Invalid request body."},
+                            status_code=400)
+    try:
+        data, filename, sheet, verify = _import_upload(body)
+    except LeadImportError as e:
+        return JSONResponse({"success": False, "message": str(e)},
+                            status_code=400)
+
+    _import_report = None
+    _import_error = ""
+    _import_started_at = datetime.now(timezone.utc).isoformat()
+    _import_task = asyncio.create_task(
+        _run_import_job(data, filename, sheet, verify))
+    return {"success": True, "message": "Import started.", "filename": filename,
+            "verify": verify}
+
+
+@app.get("/api/import/status")
+async def lead_import_status():
+    running = bool(_import_task and not _import_task.done())
+    return {
+        "running": running,
+        "report": None if running else _import_report,
+        "error": "" if running else _import_error,
+        "started_at": _import_started_at,
+    }
+
+
+@app.get("/api/import/template.csv")
+async def lead_import_template():
+    from harvey.lead_import import template_csv
+
+    return Response(
+        template_csv(),
+        media_type="text/csv",
+        headers={"Content-Disposition":
+                 'attachment; filename="harvey-import-template.csv"'},
     )
 
 
