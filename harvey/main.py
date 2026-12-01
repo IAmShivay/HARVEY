@@ -26,6 +26,9 @@ logging.basicConfig(
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+# httpx logs every request URL at INFO, and the verifier APIs take their key
+# as a query parameter. Keep those URLs (and keys) out of harvey.log.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("harvey")
 
 # Backoff for consecutive failed cycles: 60s, 120s, 240s, ... capped at 15 min

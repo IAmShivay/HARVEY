@@ -426,6 +426,95 @@ def cmd_companies(args):
     print()
 
 
+def _print_import_report(report: dict, dry_run: bool) -> None:
+    """Print an import/preview report the way a person reads it."""
+    heading = "Import preview" if dry_run else "Import complete"
+    sheet = f" — sheet: {report['sheet']}" if report.get("sheet") else ""
+    print(f"\n  {heading}: {report.get('filename', '')}{sheet}")
+    print(f"  Rows ready: {report.get('rows_ready', 0)}"
+          f"   Skipped: {report.get('rows_skipped', 0)}")
+    statuses = report.get("statuses") or {}
+    if statuses:
+        print("  Email status: " + ", ".join(
+            f"{name} {count}" for name, count in sorted(statuses.items())))
+    print(f"  Companies: {report.get('companies_new', 0)} new, "
+          f"{report.get('companies_existing', 0)} existing")
+    if report.get("duplicates_in_db"):
+        print(f"  Already in Harvey: {report['duplicates_in_db']} (skipped)")
+    if report.get("to_verify"):
+        print(f"  Addresses to verify: {report['to_verify']}")
+    verifier = report.get("verifier")
+    if verifier and verifier.get("provider"):
+        remaining = verifier.get("remaining")
+        left = "unknown" if remaining is None else str(remaining)
+        print(f"  Verifier: {verifier['provider']} ({left} credits remaining)")
+    elif verifier and verifier.get("status") == "missing":
+        print("  Verifier: none configured")
+
+    for warning in report.get("warnings") or []:
+        print(f"\n  ! {warning}")
+    problems = report.get("problems") or []
+    if problems:
+        print("\n  Skipped rows:")
+        for problem in problems:
+            who = problem.get("email") or problem.get("company") or ""
+            print(f"    line {problem.get('line')}: {problem.get('reason')}"
+                  + (f"  ({who})" if who else ""))
+        if report.get("rows_skipped", 0) > len(problems):
+            print(f"    … and {report['rows_skipped'] - len(problems)} more")
+    sample = report.get("sample") or []
+    if sample:
+        print("\n  Sample:")
+        for row in sample:
+            print(f"    {row.get('company')} — {row.get('contact')}"
+                  f" <{row.get('email')}> ({row.get('email_status')})")
+    print()
+    if report.get("message"):
+        print(f"  {report['message']}\n")
+
+
+def cmd_import(args):
+    """Import leads from an Excel workbook or CSV into the pipeline."""
+    from harvey.config import load_config, load_env
+    from harvey.lead_import import (
+        LeadImportError, import_leads, preview_import, template_csv,
+    )
+    from harvey.state import StateManager
+
+    if args.template:
+        path = Path(args.template).expanduser()
+        path.write_text(template_csv(), encoding="utf-8")
+        print(f"\n  Wrote an import template to {path}\n")
+        return
+
+    if not args.file:
+        raise LeadImportError("Give a file to import, or use --template PATH.")
+
+    path = Path(args.file).expanduser()
+    if not path.exists():
+        raise LeadImportError(f"File not found: {path}")
+    data = path.read_bytes()
+    env = load_env()
+    config = load_config()
+
+    async def _run():
+        state = StateManager()
+        await state.init_db()
+        if args.dry_run:
+            return await preview_import(
+                data, path.name, sheet=args.sheet, verify=args.verify,
+                state=state, env=env, config=config,
+            )
+        return await import_leads(
+            data, path.name, sheet=args.sheet, verify=args.verify,
+            source=args.source, max_verify=args.max_verify,
+            state=state, env=env, config=config,
+        )
+
+    report = asyncio.run(_run())
+    _print_import_report(report, dry_run=args.dry_run)
+
+
 def cmd_export(args):
     """Export the prospect list as a sequencer-ready CSV."""
     from harvey.state import StateManager
@@ -1047,6 +1136,33 @@ def main():
              "and login; Claude: CLI isolation flags; no model call)",
     )
     sub.set_defaults(func=cmd_status)
+
+    # harvey import
+    sub = subparsers.add_parser(
+        "import", help="Import leads from an Excel workbook or CSV"
+    )
+    sub.add_argument("file", nargs="?", default="", help="The .xlsx or .csv file to import")
+    sub.add_argument("--sheet", default="", help="Worksheet name (default: first visible sheet)")
+    sub.add_argument(
+        "--verify", choices=["missing", "always", "never"], default="missing",
+        help="Check addresses with no Email Status (missing, default), re-check "
+             "every address (always), or trust the sheet (never)",
+    )
+    sub.add_argument(
+        "--source", default="", help="Source tag recorded on the company/prospect")
+    sub.add_argument(
+        "--max-verify", type=int, default=500,
+        help="Verify at most this many addresses in one import (default: 500)",
+    )
+    sub.add_argument(
+        "--dry-run", action="store_true",
+        help="Parse and report without writing anything or spending verifier credits",
+    )
+    sub.add_argument(
+        "--template", default="",
+        help="Write a blank import-ready CSV to this path and exit",
+    )
+    sub.set_defaults(func=cmd_import)
 
     # harvey export
     sub = subparsers.add_parser(

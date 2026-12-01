@@ -78,6 +78,7 @@
       <div class="nav-label">Pipeline</div>
       <button onclick="showTab('signals', this)"><svg class="icon" aria-hidden="true"><use href="#i-signals"/></svg><span class="label">Signals</span><span class="nav-count" id="nav-signals"></span></button>
       <button onclick="showTab('discover', this)"><svg class="icon" aria-hidden="true"><use href="#i-discover"/></svg><span class="label">Discover</span></button>
+      <button onclick="showTab('import', this)"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span class="label">Import</span></button>
       <button onclick="showTab('companies', this)"><svg class="icon" aria-hidden="true"><use href="#i-companies"/></svg><span class="label">Companies</span></button>
       <button onclick="showTab('prospects', this)"><svg class="icon" aria-hidden="true"><use href="#i-contacts"/></svg><span class="label">Contacts</span></button>
       <button onclick="showTab('campaigns', this)"><svg class="icon" aria-hidden="true"><use href="#i-campaigns"/></svg><span class="label">Campaigns</span></button>
@@ -222,6 +223,55 @@
     </div>
   </div>
   <div id="discover-result"></div>
+</div>
+
+<!-- Import: the operator's own lead file, not a platform search -->
+<div id="import" class="section">
+  <div class="section-head">
+    <div>
+      <h2>Import leads</h2>
+      <p>Upload an Excel workbook or CSV of businesses and contacts you already
+         chose. Harvey adds them to the pipeline exactly like discovered leads:
+         it reads each site, writes the sequence, stages the email in the
+         Outbox and handles replies.</p>
+    </div>
+    <div><button class="btn btn-secondary btn-sm" onclick="downloadImportTemplate(this)">
+      <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Template CSV</button></div>
+  </div>
+
+  <div class="subhead">File</div>
+  <div class="card">
+    <div class="form-row">
+      <div class="form-group" style="flex:2">
+        <label class="form-label" for="import-file">Workbook or CSV</label>
+        <input class="form-input" type="file" id="import-file"
+               accept=".xlsx,.xlsm,.csv,.tsv,.txt" onchange="importFileChanged()">
+      </div>
+      <div class="form-group" id="import-sheet-group" style="display:none">
+        <label class="form-label" for="import-sheet">Worksheet</label>
+        <select class="form-input" id="import-sheet" onchange="previewImport()"></select>
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="import-verify">Email status</label>
+        <select class="form-input" id="import-verify" onchange="importVerifyChanged()">
+          <option value="missing">Verify addresses with no status</option>
+          <option value="always">Re-verify every address</option>
+          <option value="never">Trust the sheet</option>
+        </select>
+      </div>
+    </div>
+    <p class="desc" style="margin-top:0">Columns are matched by name, so
+      <b>Company</b>, <b>Website</b>, <b>First Name</b>, <b>Last Name</b>,
+      <b>Title</b> and <b>Email</b> are enough. An <b>Email Status</b> column is
+      trusted when present; only <span class="email-tag verified">verified</span>
+      (and <span class="email-tag risky">risky</span>, if your settings allow)
+      addresses are ever emailed.</p>
+    <div class="btn-group">
+      <button class="btn btn-secondary" id="import-preview-btn" onclick="previewImport()">Preview</button>
+      <button class="btn btn-primary" id="import-run-btn" onclick="runImport()" disabled>Import</button>
+    </div>
+  </div>
+  <div id="import-result"></div>
 </div>
 
 <!-- Companies -->
